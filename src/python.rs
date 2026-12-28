@@ -278,6 +278,9 @@ impl InnerReader {
 pub struct Reader {
     inner: InnerReader,
     filter: u8,
+    // Parse error hit by read_batch() after it had already collected rows;
+    // raised on the next call so that those rows are not lost.
+    pending_error: Option<String>,
 }
 
 #[pymethods]
@@ -302,7 +305,11 @@ impl Reader {
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             InnerReader::Blf(r)
         };
-        Ok(Self { inner, filter })
+        Ok(Self {
+            inner,
+            filter,
+            pending_error: None,
+        })
     }
 
     /// Return the recording start time as nanoseconds since the Unix epoch.
@@ -319,6 +326,9 @@ impl Reader {
     }
 
     fn __next__(mut slf: PyRefMut<'_, Self>, py: Python<'_>) -> PyResult<BaseObject> {
+        if let Some(e) = slf.pending_error.take() {
+            return Err(PyValueError::new_err(e));
+        }
         loop {
             match slf.inner.next_item() {
                 None => return Err(PyStopIteration::new_err(())),
@@ -335,6 +345,10 @@ impl Reader {
     /// Read up to ``n`` records and return a column-oriented dict ready for
     /// ``pd.DataFrame(batch)``.  Returns ``None`` at EOF.
     ///
+    /// If the file turns out to be corrupt or truncated part-way through a
+    /// batch, the records read so far are returned first and the next call
+    /// raises ``ValueError``.
+    ///
     /// Columns match the bronze output schema:
     /// ``timestamp_ns``, ``message_type``, ``channel``, ``can_id``,
     /// ``is_ext_id``, ``dir``, ``rtr``, ``dlc``, ``data``, ``fdf``,
@@ -346,6 +360,10 @@ impl Reader {
         py: Python<'py>,
         n: usize,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        if let Some(e) = self.pending_error.take() {
+            return Err(PyValueError::new_err(e));
+        }
+
         // Column accumulators — all same length after the loop.
         let mut timestamp_ns: Vec<u64> = Vec::with_capacity(n);
         let mut message_type: Vec<&'static str> = Vec::with_capacity(n);
@@ -383,6 +401,10 @@ impl Reader {
             }
             match self.inner.next_item() {
                 None => break,
+                Some(Err(e)) if count > 0 => {
+                    self.pending_error = Some(e.to_string());
+                    break;
+                }
                 Some(Err(e)) => return Err(PyValueError::new_err(e.to_string())),
                 Some(Ok(obj)) => {
                     if self.filter != 0 && self.filter & message_bit(&obj.message) == 0 {

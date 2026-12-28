@@ -63,6 +63,7 @@ def _install_pyspark() -> None:
 def _install_dlt() -> None:
     dlt = types.ModuleType("dlt")
     dlt.table = lambda **kwargs: lambda f: f
+    dlt.expect = lambda name, condition: lambda f: f
     dlt.read_stream = MagicMock()
     sys.modules.setdefault("dlt", dlt)
 

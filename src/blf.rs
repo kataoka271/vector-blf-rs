@@ -49,12 +49,19 @@ const BUF_SIZE: usize = 4096;
 
 // Reads one LogContainer from `r` at its current position, appending
 // the decompressed payload into `out`. `tmp` is a reusable scratch buffer.
+//
+// Returns `ParseError::Eof` only when no further container header is available.
+// Running out of bytes after the header means the container itself is cut short,
+// which is reported as `Io(UnexpectedEof)`.
 fn decompress_container<R: Read>(
     r: &mut R,
     out: &mut Vec<u8>,
     tmp: &mut Vec<u8>,
 ) -> ParseResult<()> {
-    let base_header = BaseObjectHeader::decode(&mut *r)?;
+    let base_header = BaseObjectHeader::decode(&mut *r).map_err(|e| match e {
+        ParseError::Io(ref io) if io.kind() == std::io::ErrorKind::UnexpectedEof => ParseError::Eof,
+        e => e,
+    })?;
     if base_header.obj_type != ObjType::LogContainer {
         return Err(ParseError::UnexpectedObjType(base_header.obj_type));
     }
@@ -311,12 +318,6 @@ impl<R: Read + Seek> Reader<R> {
         };
         match self.load_next_container() {
             Err(ParseError::Eof) => {
-                if truncated {
-                    self.buf.clear();
-                }
-                Err(eof_err)
-            }
-            Err(ParseError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 if truncated {
                     self.buf.clear();
                 }

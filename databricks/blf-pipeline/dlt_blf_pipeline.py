@@ -8,6 +8,7 @@ extension (PyO3/maturin), and writes structured Delta tables.
 Layer layout
 ------------
   blf_bronze                 streaming table — one row per log object, all message types
+  blf_file_status            streaming table — one row per input file: parsed fully, partially, or not at all
   blf_silver_can             streaming table — CAN / CAN-FD / CAN-FD64 messages
   blf_silver_eth             streaming table — Ethernet / EthernetEx messages
   blf_silver_someip          streaming table — SOME/IP messages parsed from Ethernet UDP frames
@@ -177,7 +178,44 @@ _BRONZE_OUTPUT_SCHEMA = StructType(
         StructField("service_name", StringType()),
         StructField("nrc", IntegerType()),
         StructField("nrc_name", StringType()),
+        # Per-file parse outcome (null except on FILE_STATUS rows)
+        StructField("parse_status", StringType()),  # "OK" | "PARTIAL" | "FAILED"
+        StructField("objects_parsed", LongType()),
+        StructField("parse_error", StringType()),
     ]
+)
+
+# Bronze columns that carry no information on a FILE_STATUS row.
+_FILE_STATUS_NULL_COLUMNS = (
+    "event_time",
+    "channel",
+    "can_id",
+    "is_ext_id",
+    "dir",
+    "rtr",
+    "dlc",
+    "data",
+    "fdf",
+    "brs",
+    "esi",
+    "src_addr",
+    "dst_addr",
+    "ether_type",
+    "vlan_tpid",
+    "vlan_cos",
+    "vlan_id",
+    "mf4_group",
+    "mf4_name",
+    "mf4_value",
+    "mf4_unit",
+    "transport",
+    "doip_src_addr",
+    "doip_target_addr",
+    "uds_type",
+    "service_id",
+    "service_name",
+    "nrc",
+    "nrc_name",
 )
 
 # Records buffered per executor before yielding a DataFrame; limits peak heap per file.
@@ -332,6 +370,10 @@ def _parse_blf_batch(iterator):
     allocations) and performs ISO-TP reassembly and DoIP extraction inline so
     UDS diagnostic rows are emitted in the same single-pass worker — no second
     file read for blf_silver_diag.
+
+    Every input file ends with exactly one FILE_STATUS row. Auto Loader marks a
+    file as processed even when parsing stops early, so without that row a
+    truncated or corrupt file is indistinguishable from a short recording.
     """
     from datetime import datetime, timezone
 
@@ -350,6 +392,8 @@ def _parse_blf_batch(iterator):
             isotp_reassemblers: dict = {}
             isotp_ff_ts: dict = {}  # (channel, can_id) -> First Frame timestamp_ns
             uds_rows: list = []
+            objects_parsed = 0
+            parse_error = None
 
             try:
                 reader = vector_blf.Reader(
@@ -385,8 +429,12 @@ def _parse_blf_batch(iterator):
                     batch["service_name"] = null_n
                     batch["nrc"] = null_n
                     batch["nrc_name"] = null_n
+                    batch["parse_status"] = null_n
+                    batch["objects_parsed"] = null_n
+                    batch["parse_error"] = null_n
 
                     yield pd.DataFrame(batch)
+                    objects_parsed += n
 
                     # inline UDS extraction — iterate over the batch columns
                     msg_types = batch["message_type"]
@@ -461,6 +509,9 @@ def _parse_blf_batch(iterator):
                                     "service_name": svc_name,
                                     "nrc": nrc,
                                     "nrc_name": nrc_name,
+                                    "parse_status": None,
+                                    "objects_parsed": None,
+                                    "parse_error": None,
                                 }
                             )
 
@@ -513,6 +564,9 @@ def _parse_blf_batch(iterator):
                                         "service_name": svc_name,
                                         "nrc": nrc,
                                         "nrc_name": nrc_name,
+                                        "parse_status": None,
+                                        "objects_parsed": None,
+                                        "parse_error": None,
                                     }
                                 )
 
@@ -520,11 +574,33 @@ def _parse_blf_batch(iterator):
                             yield pd.DataFrame(uds_rows)
                             uds_rows = []
 
-                if uds_rows:
-                    yield pd.DataFrame(uds_rows)
-
             except Exception as exc:
-                print(f"[blf_pipeline] failed to parse {spark_path!r}: {exc}")
+                parse_error = str(exc) or type(exc).__name__
+                print(f"[blf_pipeline] failed to parse {spark_path!r}: {parse_error}")
+
+            if uds_rows:
+                yield pd.DataFrame(uds_rows)
+
+            if parse_error is None:
+                parse_status = "OK"
+            else:
+                parse_status = "PARTIAL" if objects_parsed else "FAILED"
+            yield pd.DataFrame(
+                [
+                    {
+                        **dict.fromkeys(_FILE_STATUS_NULL_COLUMNS),
+                        "_source_file": spark_path,
+                        "_file_mtime": file_mtime,
+                        "_file_size_bytes": file_size,
+                        "_ingested_at": now,
+                        "timestamp_ns": 0,
+                        "message_type": "FILE_STATUS",
+                        "parse_status": parse_status,
+                        "objects_parsed": objects_parsed,
+                        "parse_error": parse_error,
+                    }
+                ]
+            )
 
 
 # ── bronze layer ──────────────────────────────────────────────────────────────
@@ -532,7 +608,7 @@ def _parse_blf_batch(iterator):
 
 @dlt.table(
     name="blf_bronze",
-    comment="Raw log objects from BLF files — one row per message.",
+    comment="Raw log objects from BLF files — one row per message, plus one FILE_STATUS row per file.",
     table_properties={
         "quality": "bronze",
         "delta.autoOptimize.optimizeWrite": "true",
@@ -561,6 +637,39 @@ def blf_bronze():
         )
         # mapInPandas yields rows as they are parsed — no full-file buffering.
         .mapInPandas(_parse_blf_batch, schema=_BRONZE_OUTPUT_SCHEMA)
+    )
+
+
+# ── file status — parse outcome per input file ────────────────────────────────
+
+
+@dlt.table(
+    name="blf_file_status",
+    comment=(
+        "Parse outcome of every input file, one row per file. "
+        "parse_status: 'OK' (read to the end), 'PARTIAL' (some objects were ingested before parsing stopped), "
+        "or 'FAILED' (nothing was ingested). parse_error holds the reason. "
+        "Downstream tables still contain the objects of PARTIAL files; join on _source_file to exclude them."
+    ),
+    table_properties={
+        "quality": "bronze",
+        "delta.autoOptimize.optimizeWrite": "true",
+    },
+)
+@dlt.expect("file_parsed_completely", "parse_status = 'OK'")
+def blf_file_status():
+    return (
+        dlt.read_stream("blf_bronze")
+        .filter(F.col("message_type") == "FILE_STATUS")
+        .select(
+            "_source_file",
+            "_file_mtime",
+            "_file_size_bytes",
+            "_ingested_at",
+            "parse_status",
+            "objects_parsed",
+            "parse_error",
+        )
     )
 
 

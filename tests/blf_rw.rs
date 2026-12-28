@@ -624,3 +624,41 @@ fn file_header_file_size_nonzero_after_finish() {
     let reader = Reader::new(sc_reader).unwrap();
     assert!(reader.header.file_size > 0);
 }
+
+// ── truncation inside a container (Reader) ────────────────────────────────────
+
+/// Two containers with one CAN object each, cut `cut` bytes before the end.
+fn read_two_containers_cut_by(cut: usize) -> Vec<Result<BaseObject, ParseError>> {
+    let blf = blf_with_containers(&[
+        uncompressed_lc(&raw_can_bytes(1_000, 0x100)),
+        uncompressed_lc(&raw_can_bytes(2_000, 0x200)),
+    ]);
+    let end = blf.len() - cut;
+    Reader::new(Cursor::new(blf[..end].to_vec()))
+        .unwrap()
+        .collect()
+}
+
+#[test]
+fn reader_errors_when_a_later_container_is_cut_short() {
+    // Cuts in the payload (10) and in the LogContainerHeader (55): the container is 80 bytes.
+    for cut in [10, 55] {
+        let got = read_two_containers_cut_by(cut);
+        assert_eq!(got.len(), 2, "cut {cut}");
+        assert!(got[0].is_ok(), "cut {cut}");
+        assert!(
+            matches!(&got[1], Err(ParseError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "cut {cut}: {:?}",
+            got[1]
+        );
+    }
+}
+
+#[test]
+fn reader_ends_cleanly_at_a_container_boundary() {
+    assert!(read_two_containers_cut_by(0).iter().all(|r| r.is_ok()));
+    // The whole second container is missing: nothing in the stream marks it as cut.
+    let got = read_two_containers_cut_by(80);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].is_ok());
+}

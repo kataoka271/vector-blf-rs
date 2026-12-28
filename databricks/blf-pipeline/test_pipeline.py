@@ -83,6 +83,26 @@ def _doip_diag(src_addr: int, target_addr: int, uds_payload: bytes) -> bytes:
 # ── _local_path ───────────────────────────────────────────────────────────────
 
 
+def _can_container(can_id: int, data: bytes = bytes(8)) -> bytes:
+    """One uncompressed LogContainer holding a single CAN message (object type 1)."""
+    can = struct.pack("<HBBI8s", 1, 0, 8, can_id, data)
+    obj = b"LOBJ" + struct.pack("<HHII", 32, 1, 32 + len(can), 1) + struct.pack("<IHHQ", 2, 0, 0, 1_000) + can
+    return b"LOBJ" + struct.pack("<HHII", 16, 1, 32 + len(obj), 10) + struct.pack("<HHIII", 0, 0, 0, len(obj), 0) + obj
+
+
+def _blf(containers: list[bytes]) -> bytes:
+    return b"LOGG" + struct.pack("<I", 144) + bytes(136) + b"".join(containers)
+
+
+def _parse_file(path: str) -> tuple[pd.DataFrame, pd.Series]:
+    """Run the bronze worker on one file; return (object rows, FILE_STATUS row)."""
+    batch_df = pd.DataFrame({"_source_file": [path], "_file_mtime": [None], "_file_size_bytes": [None]})
+    df = pd.concat(list(pipeline._parse_blf_batch(iter([batch_df]))), ignore_index=True)
+    is_status = df["message_type"] == "FILE_STATUS"
+    assert is_status.sum() == 1
+    return df[~is_status], df[is_status].iloc[0]
+
+
 def test_local_path_dbfs_volume_prefix():
     assert pipeline._local_path("dbfs:/Volumes/cat/schema/raw") == "/Volumes/cat/schema/raw"
 
@@ -638,6 +658,8 @@ def test_parse_blf_batch_output_schema() -> None:
     path = str(DATA_DIR / "test_logfile.blf")
     batch_df = pd.DataFrame({"_source_file": [path], "_file_mtime": [None], "_file_size_bytes": [None]})
     df = pd.concat(list(pipeline._parse_blf_batch(iter([batch_df]))), ignore_index=True)
+    df = df[df["message_type"] != "FILE_STATUS"]
+    assert not df.empty
     required = {"_source_file", "_ingested_at", "timestamp_ns", "message_type", "channel", "can_id", "data"}
     assert required.issubset(set(df.columns))
     assert (df["_source_file"] == path).all()
@@ -645,12 +667,56 @@ def test_parse_blf_batch_output_schema() -> None:
 
 
 @_needs_vector_blf
-def test_parse_blf_batch_missing_file_does_not_raise() -> None:
-    batch_df = pd.DataFrame(
-        {"_source_file": ["/nonexistent/missing.blf"], "_file_mtime": [None], "_file_size_bytes": [None]}
-    )
+def test_parse_blf_batch_missing_file_reports_failed() -> None:
+    objects, status = _parse_file("/nonexistent/missing.blf")
+    assert objects.empty
+    assert status["parse_status"] == "FAILED"
+    assert status["objects_parsed"] == 0
+    assert status["parse_error"]
+
+
+@_needs_vector_blf
+def test_parse_blf_batch_complete_file_reports_ok(tmp_path) -> None:
+    path = tmp_path / "ok.blf"
+    path.write_bytes(_blf([_can_container(0x100), _can_container(0x200)]))
+    objects, status = _parse_file(str(path))
+    assert list(objects["can_id"]) == [0x100, 0x200]
+    assert status["parse_status"] == "OK"
+    assert status["objects_parsed"] == 2
+    assert status["parse_error"] is None
+
+
+@_needs_vector_blf
+def test_parse_blf_batch_truncated_container_reports_partial(tmp_path) -> None:
+    path = tmp_path / "truncated.blf"
+    path.write_bytes(_blf([_can_container(0x100), _can_container(0x200)])[:-10])
+    objects, status = _parse_file(str(path))
+    assert list(objects["can_id"]) == [0x100]  # rows before the damage are kept
+    assert status["parse_status"] == "PARTIAL"
+    assert status["objects_parsed"] == 1
+    assert status["parse_error"]
+
+
+@_needs_vector_blf
+def test_parse_blf_batch_bad_file_does_not_affect_the_next_one(tmp_path) -> None:
+    bad, good = tmp_path / "bad.blf", tmp_path / "good.blf"
+    bad.write_bytes(b"not a blf file" * 20)
+    good.write_bytes(_blf([_can_container(0x100)]))
+    batch_df = pd.DataFrame({"_source_file": [str(bad), str(good)], "_file_mtime": None, "_file_size_bytes": None})
+    df = pd.concat(list(pipeline._parse_blf_batch(iter([batch_df]))), ignore_index=True)
+    status = df[df["message_type"] == "FILE_STATUS"].set_index("_source_file")["parse_status"]
+    assert status.to_dict() == {str(bad): "FAILED", str(good): "OK"}
+
+
+@_needs_vector_blf
+def test_parse_blf_batch_frames_share_the_same_columns(tmp_path) -> None:
+    """mapInPandas rejects frames whose columns differ from the declared schema."""
+    path = tmp_path / "uds.blf"
+    path.write_bytes(_blf([_can_container(0x7E0, bytes([0x02, 0x10, 0x03, 0, 0, 0, 0, 0]))]))
+    batch_df = pd.DataFrame({"_source_file": [str(path)], "_file_mtime": [None], "_file_size_bytes": [None]})
     frames = list(pipeline._parse_blf_batch(iter([batch_df])))
-    assert frames == []
+    assert [f["message_type"].iloc[0] for f in frames] == ["CAN", "UDS_CAN", "FILE_STATUS"]
+    assert len({frozenset(f.columns) for f in frames}) == 1
 
 
 # ── _decode_signals integration tests ────────────────────────────────────────

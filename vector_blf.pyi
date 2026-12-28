@@ -93,6 +93,9 @@ class Reader:
     def read_batch(self, n: int = 50000) -> Optional[Dict[str, List]]:
         """Read up to n records and return a column-oriented dict ready for pd.DataFrame.
 
+        If the file is corrupt or truncated part-way through a batch, the records
+        read so far are returned first and the next call raises ValueError.
+
         Returns None at EOF. Columns: timestamp_ns, message_type, channel, can_id,
         is_ext_id, dir, rtr, dlc, data, fdf, brs, esi, src_addr, dst_addr,
         ether_type, vlan_tpid, vlan_cos, vlan_id,

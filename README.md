@@ -183,6 +183,8 @@ Auto Loader (*.blf -> file paths)
          v
 blf_bronze                  -- all message types, one row per log object
          |
+         +---> blf_file_status             -- one row per input file: OK / PARTIAL / FAILED
+         |
          +---> blf_silver_can              -- CAN / CAN-FD / CAN-FD64
          |          |
          |          +---> blf_silver_can_container_pdus  -- I-PDU payloads (IPduM)
@@ -203,7 +205,9 @@ blf_gold_signals            -- CAN + ETH + SOME/IP signals unified schema
 ```
 
 Auto Loader tracks which files have been processed, so only new BLF files
-are ingested on each run (exactly-once, incremental). In `prod` this
+are ingested on each run (exactly-once, incremental). A file counts as processed
+even if it is truncated or corrupt, so check `blf_file_status` for files that were
+ingested partially or not at all. In `prod` this
 pipeline runs `continuous: true` (auto-restarting).
 
 Signal definitions are loaded from CSVs (see Pipeline parameters). `assets/can_signals.csv` and `assets/someip_signals.csv` in this repo contain demo signal sets.
